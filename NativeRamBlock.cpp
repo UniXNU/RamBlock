@@ -78,14 +78,14 @@ class NativeRamBlock : public IOBlockStorageDevice {
   uint8_t seedHash[32] = {};
   persist::Overlay overlay;
   uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
-  static constexpr uint32_t kStagePages = 32;
+  static constexpr uint32_t kStagePages = 64;
   // Direct mode runs requests concurrently; only a request's own state is unshared:
   //  - a staging buffer from the pool (stage is its first entry), taken for the request;
   //  - a write holds its page range (writes to the same pages never overlap; a partial page is read, merged and written back) and the
   //    flush lock shared; a flush holds it exclusive, so every bit it writes names a page the sync before it made durable;
   //  - bitLock serializes Overlay::commitRun (bits, their bitmap blocks in write through, the dirty marks) and the flush timer state.
   // Lock order: page range, flush lock, bitLock; flushMutex before the flush lock. Reads take none of them.
-  static constexpr uint32_t kStagePool = 8, kRanges = 16;
+  static constexpr uint32_t kStagePool = 16, kRanges = 32;
   uint8_t *stagePool[kStagePool] = {};
   uint32_t stageFree = 0, stageCount = 0;
   IOLock *poolLock = nullptr, *rangeLock = nullptr, *bitLock = nullptr, *flushMutex = nullptr;
