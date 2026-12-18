@@ -21,6 +21,7 @@
 #include "SparseDisk.h"
 #include "PersistOverlay.h"
 #include "DirectDisk.h"
+#include "PagePool.h"
 
 extern "C" {
 extern unsigned long gPhysBase, gPhysSize;
@@ -75,6 +76,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
   uint64_t capacity = 0;
   bool online = false;
   RamSparseDisk sparse = {};
+  RamPagePool pool;   // all of sparse.pages
   // A disk above 2 GiB keeps only the nonzero pages of its seed (SeedDisk.h), in memory proportional to the content, and is served by the
   // direct (store-backed) path alone: it needs the persistent store open read-write, or its requests fail.
   SeedDisk big = {};
@@ -287,7 +289,7 @@ public:
             bool operator()(uint64_t i, const uint8_t *page) {
               if (i >= self->sparse.bytes / 4096) return false;
               if (!self->sparse.pages[i]) {
-                uint8_t *fresh = static_cast<uint8_t *>(IOMallocZero(4096));
+                uint8_t *fresh = self->pool.allocate();
                 if (!fresh) return false;
                 self->sparse.pages[i] = fresh;
                 self->sparse.resident += 4096;
@@ -416,7 +418,7 @@ bool NativeRamBlock::start(IOService *provider)
     }else{
       sparse.bytes=logical;
       sparse.pages=static_cast<uint8_t **>(IOMallocZero((logical/4096)*sizeof(uint8_t *)));
-      if(!ramSparseImport(sparse,memory,bytes,ops))return false;
+      if(!ramSparseImport(sparse,memory,bytes,pool))return false;
     }
   }
   capacity = logical / 512;
@@ -537,10 +539,11 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
   if(sparse.pages||isBig){
     struct Operations {
       IOMemoryDescriptor *buffer;
-      uint8_t *allocate(){return static_cast<uint8_t *>(IOMallocZero(4096));}
+      RamPagePool &pool;
+      uint8_t *allocate(){return pool.allocate();}
       uint64_t read(uint64_t at,void *p,uint64_t n){return buffer->readBytes(at,p,n);}
       uint64_t copy(uint64_t at,const void *p,uint64_t n){return buffer->writeBytes(at,p,n);}
-    } ops={buffer};
+    } ops={buffer,pool};
     bool write=buffer->getDirection()==kIODirectionOut;
     {
     actual=ramSparseIO(sparse,write,block*512,bytes,ops,noMemory);
@@ -673,7 +676,7 @@ void NativeRamBlock::free()
   if (flushMutex) { IOLockFree(flushMutex); flushMutex = nullptr; }
   if (flushRw) { IORWLockFree(flushRw); flushRw = nullptr; }
   if(sparse.pages){
-    for(uint64_t i=0;i<sparse.bytes/4096;++i)if(sparse.pages[i])IOFree(sparse.pages[i],4096);
+    pool.release();
     IOFree(sparse.pages,(sparse.bytes/4096)*sizeof(uint8_t *));sparse={};
   }
   // Dense boot allocation and packed input remain owned until reboot.
