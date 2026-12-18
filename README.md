@@ -28,3 +28,8 @@ the last flush sends no command.
 `Test/concurrent.cpp` runs readers, writers, a flusher and power-loss snapshots
 with the same lock structure in write-back and write-through modes; build it
 with `-fsanitize=thread` as well. `Test/writeback.cpp` covers flush failures.
+
+A disk in memory takes its pages from 1 MiB runs of the kernel data heaps
+(`PagePool.h`), alternating with the shared data heap where the kernel has one
+until a heap refuses a run;
+`Test/page-pool.cpp` builds once without and once with `-DSHARED_HEAP`.
