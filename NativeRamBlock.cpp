@@ -131,7 +131,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
   // Makes the written pages and their bitmap blocks durable; a failure stops all further writes, as a failed store write does. Nothing
   // written since the last flush: every page and bit is already durable, so no command is sent.
   bool flushStore(bool timer) {
-    if (!writeBack || !overlay.active) return true;
+    if (!writeBack || !overlay.active) return !__atomic_load_n(&directFailed, __ATOMIC_ACQUIRE);
     IOLockLock(flushMutex);
     IORWLockWrite(flushRw);   // waits for the writes in progress; their bits are set when they release it
     bool ok = true;
@@ -367,8 +367,8 @@ public:
   IOReturn reportWriteProtection(bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn doSynchronizeCache() override {
     if (!online) return kIOReturnNotReady;
-    // Write through: every changed page is on the medium, with its bitmap bit, before its write completed (PersistOverlay.h).
-    if (!writeBack) return kIOReturnSuccess;
+    // Direct write through: successful writes are already durable. Report a previous store write failure here as well.
+    // Non-direct persistence may fall back to volatile operation without setting directFailed.
     // Write back: the pages written so far, then their bitmap blocks. Barrier and full requests are both served as a full flush.
     return flushStore(false) ? kIOReturnSuccess : kIOReturnIOError;
   }
