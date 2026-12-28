@@ -48,6 +48,9 @@ int native_ufs_store_readv(const NativeUfsStoreRun *, uint32_t) __attribute__((w
 int native_ufs_store_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
 // Write without forced unit access (the device's write cache may hold it until native_ufs_store_sync). Present: write back.
 int native_ufs_store_write_cached(uint64_t, uint32_t, const void *) __attribute__((weak_import));
+struct NativeUfsStoreWriteRun { uint64_t rel; uint32_t blocks; const void *src; };
+int native_ufs_store_writev(const NativeUfsStoreWriteRun *, uint32_t) __attribute__((weak_import));
+int native_ufs_store_writev_cached(const NativeUfsStoreWriteRun *, uint32_t) __attribute__((weak_import));
 int native_ufs_store_sync(void) __attribute__((weak_import));
 unsigned native_ufs_store_gpt_check(void) __attribute__((weak_import));
 // Diagnostics. state: 0 off, 1 blank (read-only probe), 2 resumed, 3 fresh (Install and boot), 4 refused/failed, 5 degraded after an I/O
@@ -81,7 +84,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
   bool isBig = false;
   uint8_t seedHash[32] = {};
   persist::Overlay overlay;
-  uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
+  uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages (256 KiB), one write or read run
   static constexpr uint32_t kStagePages = 64;
   // Direct mode runs requests concurrently; only a request's own state is unshared:
   //  - a staging buffer from the pool (stage is its first entry), taken for the request;
@@ -91,7 +94,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
   // Lock order: page range, flush lock, bitLock; flushMutex before the flush lock. Reads take none of them.
   static constexpr uint32_t kStagePool = 16, kRanges = 32;
   static constexpr uint64_t kMaxTransferBytes = 4ull << 20;   // the request size published to IOBlockStorageDriver
-  static constexpr unsigned kReadExtra = 3;   // extra stage buffers one read may borrow: 4 store runs in flight (ShengUfs kReadPipe)
+  static constexpr unsigned kReadExtra = 7;   // extra 256 KiB stage buffers one read/write may borrow: up to 8 runs (2 MiB, QD=8) in flight
   uint8_t *stagePool[kStagePool] = {};
   uint32_t stageFree = 0, stageCount = 0;
   IOLock *poolLock = nullptr, *rangeLock = nullptr, *bitLock = nullptr, *flushMutex = nullptr;
@@ -125,6 +128,16 @@ class NativeRamBlock : public IOBlockStorageDevice {
       return native_ufs_store_readv(out, count) != 0;
     }
     bool write(uint64_t b, uint32_t n, const void *s) { return cached ? native_ufs_store_write_cached(b, n, s) : native_ufs_store_write(b, n, s); }
+    bool writev(const DirectWriteRun *runs, unsigned count) {
+      auto fn = cached ? native_ufs_store_writev_cached : native_ufs_store_writev;
+      if (!fn || count > 1 + kDirectMaxExtra) {
+        for (unsigned k = 0; k < count; ++k) if (!write(runs[k].block, runs[k].count, runs[k].src)) return false;
+        return true;
+      }
+      NativeUfsStoreWriteRun out[1 + kDirectMaxExtra];
+      for (unsigned k = 0; k < count; ++k) out[k] = {runs[k].block, runs[k].count, runs[k].src};
+      return fn(out, count) != 0;
+    }
     bool sync() { return native_ufs_store_sync(); }
   };
   static bool fuaRequested() { uint32_t v = 0; return PE_parse_boot_argn("data-fua", &v, sizeof v) && v == 1; }
@@ -608,10 +621,10 @@ IOReturn NativeRamBlock::directReadWrite(IOMemoryDescriptor *buffer, uint64_t of
   StoreOps store; store.cached = writeBack;
   BitCommit commit = {this, store};
   bool storeError = false;
-  // A read longer than one stage may borrow up to kReadExtra more for ShengUfs's pipelined store reads (DirectDisk.h readv).
+  // A read or write longer than one stage may borrow up to kReadExtra more for ShengUfs's pipelined readv/writev (up to 4 x 1 MiB in flight).
   uint8_t *extra[kReadExtra] = {};
   unsigned extraCount = 0;
-  if (!write && bytes > (uint64_t) kStagePages * 4096) {
+  if (bytes > (uint64_t) kStagePages * 4096) {
     while (extraCount < kReadExtra && (uint64_t) (extraCount + 1) * kStagePages * 4096 < bytes) {
       uint8_t *more = tryTakeStage();
       if (!more) break;

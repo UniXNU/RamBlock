@@ -20,9 +20,15 @@
 // with up to `extraCount` (at most kDirectMaxExtra) further runs in one call, which ShengUfs keeps in flight together, and the runs are
 // then copied in order. Without readv or extra stages every run is read on its own.
 struct DirectRun { uint64_t block; uint32_t count; uint8_t *dst; };
+struct DirectWriteRun { uint64_t block; uint32_t count; const uint8_t *src; };
 static constexpr unsigned kDirectMaxExtra = 7;
 template<class T> struct DirectHasReadv {
   template<class U> static char test(decltype(&U::readv));
+  template<class U> static long test(...);
+  static constexpr bool value = sizeof(test<T>(nullptr)) == 1;
+};
+template<class T> struct DirectHasWritev {
+  template<class U> static char test(decltype(&U::writev));
   template<class U> static long test(...);
   static constexpr bool value = sizeof(test<T>(nullptr)) == 1;
 };
@@ -88,9 +94,35 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
       if (got != n) break;
       continue;
     }
-    if (skip == 0 && length - done >= 4096) {          // whole pages: one run, one durable commit
+    if (skip == 0 && length - done >= 4096) {          // whole pages: one run (or pipelined writev), one durable commit
       uint32_t n = 0;
       while (n < stagePages && (uint64_t) (n + 1) * 4096 <= length - done) ++n;
+      if constexpr (DirectHasWritev<Store>::value) {
+        if (extra && extraCount && n == stagePages && (length - done) >= (uint64_t) (n + 1) * 4096) {
+          const unsigned most = 1 + (extraCount < kDirectMaxExtra ? extraCount : kDirectMaxExtra);
+          DirectWriteRun runs[1 + kDirectMaxExtra];
+          unsigned count = 0;
+          uint32_t totalPages = 0;
+          uint64_t curDone = done;
+          bool shortRead = false;
+          while (count < most && length - curDone >= 4096) {
+            uint8_t *sbuf = (count == 0) ? stage : extra[count - 1];
+            uint32_t m = 0;
+            while (m < stagePages && (uint64_t) (m + 1) * 4096 <= length - curDone) ++m;
+            if (buf.read(curDone, sbuf, (uint64_t) m * 4096) != (uint64_t) m * 4096) { shortRead = true; break; }
+            runs[count++] = {persist::pageBlock(ov.pages, index + totalPages), m, sbuf};
+            totalPages += m;
+            curDone += (uint64_t) m * 4096;
+          }
+          if (shortRead && count == 0) break;
+          if (count > 0) {
+            if (!store.writev(runs, count) || !commit(index, totalPages)) { *storeError = true; break; }
+            done += (uint64_t) totalPages * 4096;
+            if (shortRead) break;
+            continue;
+          }
+        }
+      }
       if (buf.read(done, stage, (uint64_t) n * 4096) != (uint64_t) n * 4096) break;
       if (!ov.writePages(store, index, n, stage) || !commit(index, n)) { *storeError = true; break; }
       done += (uint64_t) n * 4096;

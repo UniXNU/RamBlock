@@ -17,11 +17,18 @@ struct Medium {
 // The same medium with readv (ShengUfs's pipelined store reads): counts the calls and the runs they carried.
 struct VMedium : Medium {
   unsigned readvCalls = 0, readvRuns = 0, failReadvAt = ~0u;
+  unsigned writevCalls = 0, writevRuns = 0, failWritevAt = ~0u;
   explicit VMedium(uint64_t n) : Medium(n) {}
   bool readv(const DirectRun *runs, unsigned count) {
     if (readvCalls++ == failReadvAt) return false;
     readvRuns += count;
     for (unsigned k = 0; k < count; ++k) if (!read(runs[k].block, runs[k].count, runs[k].dst)) return false;
+    return true;
+  }
+  bool writev(const DirectWriteRun *runs, unsigned count) {
+    if (writevCalls++ == failWritevAt) return false;
+    writevRuns += count;
+    for (unsigned k = 0; k < count; ++k) if (!write(runs[k].block, runs[k].count, runs[k].src)) return false;
     return true;
   }
 };
@@ -109,11 +116,15 @@ int main() {
       }
     }
     assert(v.readvCalls > 0 && v.readvRuns > v.readvCalls);   // several runs went out together
-    // A failing readv is a store error; a short copy in the middle of the runs stops without one.
+    assert(v.writevCalls > 0 && v.writevRuns > v.writevCalls); // several write runs went out together
+    // A failing readv/writev is a store error; a short copy in the middle of the runs stops without one.
     const uint64_t start = 100;
     { Buffer b{io}; bool e = false;
       // Make 32 pages from `start` changed so the read is one long run.
       for (uint64_t k = 0; k < 32 * 4096; ++k) io[k] = (uint8_t) (k * 7);
+      v.failWritevAt = v.writevCalls;
+      assert(directDiskIO(seed, vo, v, stage.data(), 8, extra, 3, true, start * 4096, 32 * 4096, b, &e) == 0 && e);
+      v.failWritevAt = ~0u; e = false;
       assert(directDiskIO(seed, vo, v, stage.data(), 8, extra, 3, true, start * 4096, 32 * 4096, b, &e) == 32 * 4096 && !e);
       v.failReadvAt = v.readvCalls;
       assert(directDiskIO(seed, vo, v, stage.data(), 8, extra, 3, false, start * 4096, 32 * 4096, b, &e) == 0 && e);
@@ -126,7 +137,7 @@ int main() {
       assert(v.readvCalls == calls);   // no extra stages: one run at a time, as before
       for (uint64_t k = 0; k < 32 * 4096; ++k) assert(io[k] == (uint8_t) (k * 7));
     }
-    puts("PASS: multi-stage reads: readv of long changed runs over extra stages, failures, short copies, single-stage fallback");
+    puts("PASS: multi-stage reads/writes: readv & writev over extra stages, failures, short copies, single-stage fallback");
   }
   for (auto p : seedPages) free(p);
   return 0;
