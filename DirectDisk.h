@@ -26,6 +26,11 @@ template<class T> struct DirectHasReadv {
   template<class U> static long test(...);
   static constexpr bool value = sizeof(test<T>(nullptr)) == 1;
 };
+template<class T> struct DirectHasWritev {
+  template<class U> static char test(decltype(&U::writev));
+  template<class U> static long test(...);
+  static constexpr bool value = sizeof(test<T>(nullptr)) == 1;
+};
 
 template<class Seed, class Store, class Buf, class Commit>
 static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages,
@@ -88,7 +93,33 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
       if (got != n) break;
       continue;
     }
-    if (skip == 0 && length - done >= 4096) {          // whole pages: one run, one durable commit
+    if (skip == 0 && length - done >= 4096) {          // whole pages: one run (or pipelined writev runs), one durable commit
+      if constexpr (DirectHasWritev<Store>::value) {
+        if (extra && extraCount && length - done > (uint64_t) stagePages * 4096) {
+          const unsigned most = 1 + (extraCount < kDirectMaxExtra ? extraCount : kDirectMaxExtra);
+          DirectRun runs[1 + kDirectMaxExtra];
+          unsigned count = 0;
+          uint64_t totalPages = 0;
+          bool shortRead = false;
+          while (count < most && length - done - totalPages * 4096 >= 4096) {
+            uint64_t remPages = (length - done - totalPages * 4096) / 4096;
+            uint32_t m = remPages > stagePages ? stagePages : (uint32_t) remPages;
+            uint8_t *dst = count == 0 ? stage : extra[count - 1];
+            if (buf.read(done + totalPages * 4096, dst, (uint64_t) m * 4096) != (uint64_t) m * 4096) {
+              shortRead = true;
+              break;
+            }
+            runs[count++] = {persist::pageBlock(ov.pages, index + totalPages), m, dst};
+            totalPages += m;
+          }
+          if (count) {
+            if (!store.writev(runs, count) || !commit(index, totalPages)) { *storeError = true; break; }
+            done += totalPages * 4096;
+          }
+          if (shortRead) break;
+          continue;
+        }
+      }
       uint32_t n = 0;
       while (n < stagePages && (uint64_t) (n + 1) * 4096 <= length - done) ++n;
       if (buf.read(done, stage, (uint64_t) n * 4096) != (uint64_t) n * 4096) break;
