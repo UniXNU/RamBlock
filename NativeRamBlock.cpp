@@ -45,6 +45,7 @@ int native_ufs_store_read(uint64_t, uint32_t, void *) __attribute__((weak_import
 // Several runs of the store window at once (ShengUfs keeps them in flight together); its layout is ShengUfs's NativeUfsStoreRun.
 struct NativeUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
 int native_ufs_store_readv(const NativeUfsStoreRun *, uint32_t) __attribute__((weak_import));
+int native_ufs_store_writev(const NativeUfsStoreRun *, uint32_t, int) __attribute__((weak_import));
 int native_ufs_store_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
 // Write without forced unit access (the device's write cache may hold it until native_ufs_store_sync). Present: write back.
 int native_ufs_store_write_cached(uint64_t, uint32_t, const void *) __attribute__((weak_import));
@@ -82,7 +83,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
   uint8_t seedHash[32] = {};
   persist::Overlay overlay;
   uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
-  static constexpr uint32_t kStagePages = 64;
+  static constexpr uint32_t kStagePages = 256;
   // Direct mode runs requests concurrently; only a request's own state is unshared:
   //  - a staging buffer from the pool (stage is its first entry), taken for the request;
   //  - a write holds its page range (writes to the same pages never overlap; a partial page is read, merged and written back) and the
@@ -125,6 +126,15 @@ class NativeRamBlock : public IOBlockStorageDevice {
       return native_ufs_store_readv(out, count) != 0;
     }
     bool write(uint64_t b, uint32_t n, const void *s) { return cached ? native_ufs_store_write_cached(b, n, s) : native_ufs_store_write(b, n, s); }
+    bool writev(const DirectRun *runs, unsigned count) {
+      if (!&native_ufs_store_writev || count > 1 + kDirectMaxExtra) {
+        for (unsigned k = 0; k < count; ++k) if (!write(runs[k].block, runs[k].count, runs[k].dst)) return false;
+        return true;
+      }
+      NativeUfsStoreRun out[1 + kDirectMaxExtra];
+      for (unsigned k = 0; k < count; ++k) out[k] = {runs[k].block, runs[k].count, runs[k].dst};
+      return native_ufs_store_writev(out, count, cached ? 1 : 0) != 0;
+    }
     bool sync() { return native_ufs_store_sync(); }
   };
   static bool fuaRequested() { uint32_t v = 0; return PE_parse_boot_argn("data-fua", &v, sizeof v) && v == 1; }
@@ -608,10 +618,10 @@ IOReturn NativeRamBlock::directReadWrite(IOMemoryDescriptor *buffer, uint64_t of
   StoreOps store; store.cached = writeBack;
   BitCommit commit = {this, store};
   bool storeError = false;
-  // A read longer than one stage may borrow up to kReadExtra more for ShengUfs's pipelined store reads (DirectDisk.h readv).
+  // A read or write longer than one stage may borrow up to kReadExtra more for ShengUfs's pipelined store I/O (DirectDisk.h readv/writev).
   uint8_t *extra[kReadExtra] = {};
   unsigned extraCount = 0;
-  if (!write && bytes > (uint64_t) kStagePages * 4096) {
+  if (bytes > (uint64_t) kStagePages * 4096) {
     while (extraCount < kReadExtra && (uint64_t) (extraCount + 1) * kStagePages * 4096 < bytes) {
       uint8_t *more = tryTakeStage();
       if (!more) break;
